@@ -1,0 +1,14 @@
+.DS_Store
+.thesis-loop/
+tmp/
+*.docx
+*.pdf
+*.bak
+.tmp-*
+__pycache__/
+*.pyc
+*.pyo
+*.pytest_cache/
+node_modules/
+.venv/
+venv/

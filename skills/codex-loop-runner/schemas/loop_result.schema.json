@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Codex Loop Result",
+  "type": "object",
+  "required": [
+    "done",
+    "status",
+    "summary",
+    "deliverable_message",
+    "next_step",
+    "definition_of_done_check",
+    "artifacts",
+    "blocked"
+  ],
+  "properties": {
+    "done": {
+      "type": "boolean"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["continue", "done", "blocked"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "deliverable_message": {
+      "type": "string"
+    },
+    "next_step": {
+      "type": "string"
+    },
+    "definition_of_done_check": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["criterion", "met", "evidence"],
+        "properties": {
+          "criterion": { "type": "string" },
+          "met": { "type": "boolean" },
+          "evidence": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "blocked": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": true
+}
