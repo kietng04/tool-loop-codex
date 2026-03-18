@@ -28,6 +28,20 @@ JSON_CONTRACT = """{
   "blocked": false
 }"""
 
+PLANNER_JSON_CONTRACT = """{
+  "refined_task": "A concrete execution-ready task statement.",
+  "context_summary": "A grounded summary of the current workspace and relevant constraints.",
+  "definition_of_done": [
+    "A measurable completion check grounded in the codebase."
+  ],
+  "assumptions": [
+    "Important assumption the execution agent should know."
+  ],
+  "risks": [
+    "A real implementation risk or ambiguity to watch."
+  ]
+}"""
+
 
 def render_definition_of_done(definition_of_done: list[str]) -> str:
     return "\n".join(f"- {item}" for item in definition_of_done)
@@ -50,12 +64,40 @@ Rules:
 - You must decide honestly whether the task is done.
 - Do not say done just because progress was made.
 - If any definition-of-done item is not fully satisfied, set done=false.
+- Emit at least one `definition_of_done_check` item, and make sure every definition-of-done line is covered explicitly.
 - If the task is complete, prefer `status` = `done`.
+- Use `status` = `blocked` only for a real blocker that prevents further progress in the current workspace.
+- Put absolute paths in `artifacts` whenever you can point to a concrete file or directory.
 - Your final message for this turn must be a valid JSON object only.
 - Do not wrap the JSON in markdown fences.
 
 Return a valid JSON object only, following this contract:
 {JSON_CONTRACT}
+"""
+
+
+def build_planner_prompt(goal: str, planner_context: str) -> str:
+    return f"""You are in a workspace discovery and planning phase.
+
+High-level goal:
+{goal}
+
+Additional planning context:
+{planner_context or "(none provided)"}
+
+Rules:
+- You must inspect the workspace before finalizing your answer.
+- Read the relevant files, directories, configs, and tests needed to understand the task.
+- Ground your plan in what actually exists in the repository.
+- Produce a refined execution-ready task statement.
+- Produce a detailed definition of done with measurable checks. Prefer 6-12 checklist items for non-trivial tasks.
+- Include assumptions only when they are necessary.
+- Include real risks that could affect execution quality or correctness.
+- Your final message for this turn must be a valid JSON object only.
+- Do not wrap the JSON in markdown fences.
+
+Return a valid JSON object only, following this contract:
+{PLANNER_JSON_CONTRACT}
 """
 
 
@@ -76,7 +118,10 @@ Rules:
 - Continue from the same task and same definition of done.
 - Re-evaluate honestly whether the task is now complete.
 - If the previous response was incomplete or optimistic, correct it.
+- Emit at least one `definition_of_done_check` item, and keep the checklist aligned with the full definition of done.
 - If the task is complete, prefer `status` = `done`.
+- Use `status` = `blocked` only if a real blocker now prevents forward progress.
+- Put absolute paths in `artifacts` whenever you can point to a concrete file or directory.
 - Return valid JSON only.
 - Do not wrap the JSON in markdown fences.
 

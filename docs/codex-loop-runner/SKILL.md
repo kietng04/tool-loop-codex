@@ -26,12 +26,14 @@ Do not apply this skill automatically to unrelated looping tasks. The user reque
 
 The package implements a reusable Codex loop pattern:
 
-1. Start a fresh `codex exec` session.
-2. Capture the `thread_id` from `--json` event output.
-3. Store the first raw agent response.
-4. Require the agent to emit valid JSON as the loop contract.
-5. Resume the same session with `codex exec resume <thread_id>`.
-6. Stop only when the JSON says `done=true` and every definition-of-done item is satisfied.
+1. Optionally start a fresh planner `codex exec` session from a raw user goal.
+2. Let the planner inspect the workspace and emit detailed generated inputs.
+3. Start a fresh execution `codex exec` session.
+4. Capture the execution `thread_id` from `--json` event output.
+5. Store the raw agent response.
+6. Require the agent to emit valid JSON as the loop contract.
+7. Resume the same session with `codex exec resume <thread_id>`.
+8. Stop only when the JSON says `done=true` and every definition-of-done item is satisfied.
 
 ## Files
 
@@ -39,6 +41,7 @@ The package implements a reusable Codex loop pattern:
 
 Compiles:
 
+- planner prompts;
 - bootstrap prompts;
 - resume prompts;
 - a consistent JSON response contract reminder.
@@ -47,8 +50,10 @@ Compiles:
 
 Runs the loop:
 
+- supports prompt-driven planner mode that generates task/context/dod inputs;
 - creates a run directory;
 - writes prompts, raw responses, normalized state, and event logs;
+- writes `run_summary.json` so the current/final run state is easy to inspect;
 - extracts `thread_id`;
 - validates JSON output;
 - requests repair turns if the agent emits invalid JSON;
@@ -69,13 +74,14 @@ Documents the intended result shape:
 
 ## Recommended workflow
 
-1. Write three plain-text inputs:
-   - task file
-   - context file
-   - definition-of-done file
+1. Choose one input mode:
+   - explicit mode with task/context/dod files
+   - planner mode with a raw goal or goal file
 2. Run `loop_runner.py`.
 3. Inspect the generated run directory.
 4. If needed, resume or debug based on:
+   - `planning/plan.json`
+   - `run_summary.json`
    - prompts
    - raw responses
    - normalized loop state
@@ -90,6 +96,18 @@ python3 "/Users/kietnguyen/Documents/New project/docs/codex-loop-runner/scripts/
   --dod-file "/abs/path/definition-of-done.md" \
   --workspace "/abs/path/workspace" \
   --output-dir "/abs/path/loop-run-output" \
+  --model "gpt-5.4" \
+  --max-loops 5
+```
+
+Planner-first example:
+
+```bash
+python3 "/Users/kietnguyen/Documents/New project/docs/codex-loop-runner/scripts/loop_runner.py" \
+  --goal-file "/abs/path/user-goal.md" \
+  --workspace "/abs/path/workspace" \
+  --output-dir "/abs/path/loop-run-output" \
+  --planner-model "gpt-5.4" \
   --model "gpt-5.4" \
   --max-loops 5
 ```
