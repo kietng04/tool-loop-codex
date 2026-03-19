@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 from datetime import datetime, timezone
+import time
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,32 @@ def normalize_string_list(items: list[Any], field_name: str, *, min_items: int =
     return normalized
 
 
+class CodexCommandTimeoutError(RuntimeError):
+    def __init__(
+        self,
+        *,
+        command: list[str],
+        timeout_seconds: int,
+        stdout: str | None,
+        stderr: str | None,
+    ) -> None:
+        super().__init__(f"Codex command timed out after {timeout_seconds}s: {' '.join(command)}")
+        self.stdout = decode_subprocess_output(stdout)
+        self.stderr = decode_subprocess_output(stderr)
+
+
+def log_progress(message: str) -> None:
+    print(f"[loop-runner] {message}", file=sys.stderr, flush=True)
+
+
+def decode_subprocess_output(output: str | bytes | None) -> str:
+    if output is None:
+        return ""
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace")
+    return output
+
+
 def extract_thread_id(events_text: str) -> str:
     for line in events_text.splitlines():
         line = line.strip()
@@ -85,6 +112,13 @@ def extract_thread_id(events_text: str) -> str:
         if event.get("type") == "thread.started" and isinstance(event.get("thread_id"), str):
             return event["thread_id"]
     raise LoopResultError("Could not find thread.started event with thread_id.")
+
+
+def try_extract_thread_id(events_text: str) -> str | None:
+    try:
+        return extract_thread_id(events_text)
+    except LoopResultError:
+        return None
 
 
 def parse_loop_result(message_text: str) -> dict[str, Any]:
@@ -172,15 +206,31 @@ def should_stop_loop(result: dict[str, Any]) -> bool:
     )
 
 
-def run_codex_command(command: list[str], prompt_text: str, cwd: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        command,
-        input=prompt_text,
-        text=True,
-        capture_output=True,
-        cwd=str(cwd),
-        check=False,
-    )
+def run_codex_command(
+    command: list[str],
+    prompt_text: str,
+    cwd: Path,
+    timeout_seconds: int | None,
+) -> tuple[subprocess.CompletedProcess[str], float]:
+    started_at = time.monotonic()
+    try:
+        result = subprocess.run(
+            command,
+            input=prompt_text,
+            text=True,
+            capture_output=True,
+            cwd=str(cwd),
+            check=False,
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise CodexCommandTimeoutError(
+            command=command,
+            timeout_seconds=timeout_seconds or 0,
+            stdout=exc.stdout,
+            stderr=exc.stderr,
+        ) from exc
+    return result, time.monotonic() - started_at
 
 
 def build_codex_base_command(
@@ -247,6 +297,22 @@ Re-emit the full planning response now as valid JSON only, following the same pl
 """
 
 
+def loop_timeout_recovery_prompt() -> str:
+    return """Your previous turn was interrupted before the loop-runner received a valid response.
+
+Continue from the current thread state and emit the full loop-runner response now.
+Return valid JSON only, following the same loop-runner contract.
+"""
+
+
+def planner_timeout_recovery_prompt() -> str:
+    return """Your previous planning turn was interrupted before the loop-runner received a valid response.
+
+Continue from the current planner thread state and emit the full planner response now.
+Return valid JSON only, following the same planner contract.
+"""
+
+
 def normalize_definition_of_done_lines(lines: list[str]) -> list[str]:
     normalized: list[str] = []
     for raw_line in lines:
@@ -285,6 +351,99 @@ def build_generated_context(planner_result: dict[str, Any]) -> str:
     return "\n\n".join(sections)
 
 
+def record_timeout_state(
+    *,
+    summary_path: Path,
+    run_summary: dict[str, Any],
+    stop_reason: str,
+    error_message: str,
+    events_text: str,
+    thread_id_path: Path | None = None,
+) -> None:
+    thread_id = try_extract_thread_id(events_text)
+    if thread_id and not run_summary.get("thread_id"):
+        run_summary["thread_id"] = thread_id
+        if thread_id_path is not None:
+            thread_id_path.write_text(thread_id, encoding="utf-8")
+    run_summary["stop_reason"] = stop_reason
+    run_summary["last_error"] = error_message
+    run_summary["finished_at"] = utc_now_iso()
+    write_run_summary(summary_path, run_summary)
+
+
+def run_codex_command_with_timeout_recovery(
+    *,
+    command: list[str],
+    prompt_text: str,
+    cwd: Path,
+    timeout_seconds: int | None,
+    workspace: Path,
+    model: str,
+    last_message_path: Path,
+    recovery_prompt: str,
+    timeout_retries: int,
+) -> tuple[subprocess.CompletedProcess[str], float]:
+    attempt = 0
+    active_command = command
+    active_prompt = prompt_text
+    active_timeout_seconds = timeout_seconds
+    collected_stdout = ""
+    collected_stderr = ""
+    total_elapsed = 0.0
+
+    while True:
+        try:
+            result, elapsed_seconds = run_codex_command(
+                active_command,
+                active_prompt,
+                cwd,
+                active_timeout_seconds,
+            )
+            total_elapsed += elapsed_seconds
+            if collected_stdout or collected_stderr:
+                result = subprocess.CompletedProcess(
+                    args=result.args,
+                    returncode=result.returncode,
+                    stdout=collected_stdout + result.stdout,
+                    stderr=collected_stderr + result.stderr,
+                )
+            return result, total_elapsed
+        except CodexCommandTimeoutError as exc:
+            collected_stdout += exc.stdout
+            collected_stderr += exc.stderr
+            if attempt >= timeout_retries:
+                raise CodexCommandTimeoutError(
+                    command=active_command,
+                    timeout_seconds=active_timeout_seconds or 0,
+                    stdout=collected_stdout,
+                    stderr=collected_stderr,
+                ) from exc
+
+            thread_id = try_extract_thread_id(collected_stdout)
+            if not thread_id:
+                raise CodexCommandTimeoutError(
+                    command=active_command,
+                    timeout_seconds=active_timeout_seconds or 0,
+                    stdout=collected_stdout,
+                    stderr=collected_stderr,
+                ) from exc
+
+            attempt += 1
+            if timeout_seconds is not None:
+                active_timeout_seconds = timeout_seconds * (attempt + 1)
+            active_command = build_codex_base_command(
+                workspace,
+                model,
+                last_message_path,
+                resume_thread_id=thread_id,
+            )
+            active_prompt = recovery_prompt
+            log_progress(
+                f"Timeout detected. Retrying via resume on thread_id={thread_id} "
+                f"({attempt}/{timeout_retries}) with timeout {active_timeout_seconds}s."
+            )
+
+
 def prepare_prompt_driven_inputs(
     *,
     goal: str,
@@ -293,6 +452,8 @@ def prepare_prompt_driven_inputs(
     output_dir: Path,
     model: str,
     repair_attempts: int,
+    timeout_retries: int,
+    codex_timeout_seconds: int | None = None,
 ) -> tuple[str, str, list[str]]:
     planning_dir = output_dir / "planning"
     planning_dir.mkdir(parents=True, exist_ok=True)
@@ -310,7 +471,17 @@ def prepare_prompt_driven_inputs(
     generated_dod_path = planning_dir / "generated-dod.md"
 
     planner_command = build_codex_base_command(workspace, model, planner_raw_path)
-    planner_result = run_codex_command(planner_command, planner_prompt, workspace)
+    planner_result, _ = run_codex_command_with_timeout_recovery(
+        command=planner_command,
+        prompt_text=planner_prompt,
+        cwd=workspace,
+        timeout_seconds=codex_timeout_seconds,
+        workspace=workspace,
+        model=model,
+        last_message_path=planner_raw_path,
+        recovery_prompt=planner_timeout_recovery_prompt(),
+        timeout_retries=timeout_retries,
+    )
     planner_events_path.write_text(planner_result.stdout, encoding="utf-8")
     if planner_result.returncode != 0:
         raise RuntimeError(planner_result.stderr.strip() or "Planner command failed")
@@ -338,7 +509,17 @@ def prepare_prompt_driven_inputs(
                 repair_raw_path,
                 resume_thread_id=planner_thread_id,
             )
-            repair_result = run_codex_command(repair_command, repair_message, workspace)
+            repair_result, _ = run_codex_command_with_timeout_recovery(
+                command=repair_command,
+                prompt_text=repair_message,
+                cwd=workspace,
+                timeout_seconds=codex_timeout_seconds,
+                workspace=workspace,
+                model=model,
+                last_message_path=repair_raw_path,
+                recovery_prompt=planner_timeout_recovery_prompt(),
+                timeout_retries=timeout_retries,
+            )
             repair_events_path.write_text(repair_result.stdout, encoding="utf-8")
             if repair_result.returncode != 0:
                 raise RuntimeError(repair_result.stderr.strip() or "Planner repair command failed")
@@ -371,6 +552,8 @@ def run_loop(
     model: str,
     max_loops: int,
     repair_attempts: int,
+    timeout_retries: int,
+    codex_timeout_seconds: int | None,
 ) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     prompts_dir = output_dir / "prompts"
@@ -406,7 +589,33 @@ def run_loop(
     first_events = events_dir / "loop-1.jsonl"
 
     start_command = build_codex_base_command(workspace, model, first_last_message)
-    start_result = run_codex_command(start_command, bootstrap_prompt, workspace)
+    log_progress("Starting loop 1 with a fresh codex exec session.")
+    try:
+        start_result, elapsed_seconds = run_codex_command_with_timeout_recovery(
+            command=start_command,
+            prompt_text=bootstrap_prompt,
+            cwd=workspace,
+            timeout_seconds=codex_timeout_seconds,
+            workspace=workspace,
+            model=model,
+            last_message_path=first_last_message,
+            recovery_prompt=loop_timeout_recovery_prompt(),
+            timeout_retries=timeout_retries,
+        )
+    except CodexCommandTimeoutError as exc:
+        first_events.write_text(exc.stdout, encoding="utf-8")
+        if exc.stderr:
+            sys.stderr.write(exc.stderr)
+        record_timeout_state(
+            summary_path=summary_path,
+            run_summary=run_summary,
+            stop_reason="start_command_timeout",
+            error_message=str(exc),
+            events_text=exc.stdout,
+            thread_id_path=thread_id_path,
+        )
+        log_progress(str(exc))
+        return 124
     first_events.write_text(start_result.stdout, encoding="utf-8")
     if start_result.returncode != 0:
         run_summary["stop_reason"] = "start_command_failed"
@@ -427,6 +636,9 @@ def run_loop(
     thread_id_path.write_text(thread_id, encoding="utf-8")
     run_summary["thread_id"] = thread_id
     write_run_summary(summary_path, run_summary)
+    log_progress(
+        f"Loop 1 session started in {elapsed_seconds:.1f}s. Captured thread_id={thread_id}."
+    )
 
     loop_index = 1
     while loop_index <= max_loops:
@@ -459,7 +671,38 @@ def run_loop(
                     repair_last_message,
                     resume_thread_id=thread_id,
                 )
-                repair_result = run_codex_command(repair_command, repair_message, workspace)
+                log_progress(
+                    f"Loop {loop_index} emitted invalid JSON. "
+                    f"Requesting repair turn {repair_index + 1}/{repair_attempts}."
+                )
+                try:
+                    repair_result, repair_elapsed_seconds = run_codex_command_with_timeout_recovery(
+                        command=repair_command,
+                        prompt_text=repair_message,
+                        cwd=workspace,
+                        timeout_seconds=codex_timeout_seconds,
+                        workspace=workspace,
+                        model=model,
+                        last_message_path=repair_last_message,
+                        recovery_prompt=loop_timeout_recovery_prompt(),
+                        timeout_retries=timeout_retries,
+                    )
+                except CodexCommandTimeoutError as exc:
+                    repair_events.write_text(exc.stdout, encoding="utf-8")
+                    if exc.stderr:
+                        sys.stderr.write(exc.stderr)
+                    run_summary["loop_count"] = loop_index
+                    run_summary["repair_count"] = int(run_summary["repair_count"]) + 1
+                    record_timeout_state(
+                        summary_path=summary_path,
+                        run_summary=run_summary,
+                        stop_reason="repair_command_timeout",
+                        error_message=str(exc),
+                        events_text=exc.stdout,
+                        thread_id_path=thread_id_path,
+                    )
+                    log_progress(str(exc))
+                    return 124
                 repair_events.write_text(repair_result.stdout, encoding="utf-8")
                 if repair_result.returncode != 0:
                     run_summary["loop_count"] = loop_index
@@ -476,6 +719,10 @@ def run_loop(
                 run_summary["last_error"] = error
                 write_run_summary(summary_path, run_summary)
                 raw_message = repair_last_message.read_text(encoding="utf-8")
+                log_progress(
+                    f"Repair turn {repair_index + 1} for loop {loop_index} completed "
+                    f"in {repair_elapsed_seconds:.1f}s."
+                )
 
         assert parsed is not None
         normalized_state_path = state_dir / f"loop-{loop_index}.json"
@@ -484,6 +731,10 @@ def run_loop(
         run_summary["last_error"] = None
         run_summary["last_result"] = parsed
         write_run_summary(summary_path, run_summary)
+        log_progress(
+            f"Loop {loop_index} parsed successfully with status={parsed['status']!r} "
+            f"done={parsed['done']} blocked={parsed['blocked']}."
+        )
 
         if should_stop_loop(parsed):
             run_summary["stop_reason"] = "done"
@@ -519,7 +770,34 @@ def run_loop(
             next_last_message,
             resume_thread_id=thread_id,
         )
-        resume_result = run_codex_command(resume_command, next_prompt, workspace)
+        log_progress(f"Continuing with loop {loop_index + 1} on thread_id={thread_id}.")
+        try:
+            resume_result, resume_elapsed_seconds = run_codex_command_with_timeout_recovery(
+                command=resume_command,
+                prompt_text=next_prompt,
+                cwd=workspace,
+                timeout_seconds=codex_timeout_seconds,
+                workspace=workspace,
+                model=model,
+                last_message_path=next_last_message,
+                recovery_prompt=loop_timeout_recovery_prompt(),
+                timeout_retries=timeout_retries,
+            )
+        except CodexCommandTimeoutError as exc:
+            next_events.write_text(exc.stdout, encoding="utf-8")
+            if exc.stderr:
+                sys.stderr.write(exc.stderr)
+            run_summary["loop_count"] = loop_index
+            record_timeout_state(
+                summary_path=summary_path,
+                run_summary=run_summary,
+                stop_reason="resume_command_timeout",
+                error_message=str(exc),
+                events_text=exc.stdout,
+                thread_id_path=thread_id_path,
+            )
+            log_progress(str(exc))
+            return 124
         next_events.write_text(resume_result.stdout, encoding="utf-8")
         if resume_result.returncode != 0:
             run_summary["loop_count"] = loop_index
@@ -529,6 +807,7 @@ def run_loop(
             write_run_summary(summary_path, run_summary)
             sys.stderr.write(resume_result.stderr)
             return resume_result.returncode or 1
+        log_progress(f"Loop {loop_index + 1} completed in {resume_elapsed_seconds:.1f}s.")
         loop_index += 1
 
     return 2
@@ -569,6 +848,18 @@ def main() -> int:
         default=1,
         help="Number of repair turns to request if the planner emits invalid JSON",
     )
+    parser.add_argument(
+        "--timeout-retries",
+        type=int,
+        default=2,
+        help="Number of automatic resume attempts to make after a codex timeout when thread_id is available",
+    )
+    parser.add_argument(
+        "--codex-timeout-seconds",
+        type=int,
+        default=None,
+        help="Optional timeout for each codex exec or resume call",
+    )
     args = parser.parse_args()
 
     has_explicit_inputs = any([args.task_file, args.context_file, args.dod_file])
@@ -604,6 +895,8 @@ def main() -> int:
             output_dir=Path(args.output_dir),
             model=args.planner_model or args.model,
             repair_attempts=args.planner_repair_attempts,
+            timeout_retries=args.timeout_retries,
+            codex_timeout_seconds=args.codex_timeout_seconds,
         )
 
     return run_loop(
@@ -615,6 +908,8 @@ def main() -> int:
         model=args.model,
         max_loops=args.max_loops,
         repair_attempts=args.repair_attempts,
+        timeout_retries=args.timeout_retries,
+        codex_timeout_seconds=args.codex_timeout_seconds,
     )
 
 

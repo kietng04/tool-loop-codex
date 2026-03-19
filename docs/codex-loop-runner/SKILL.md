@@ -7,9 +7,10 @@ description: Use only when the user explicitly asks to use, build, extend, or ru
 
 This skill is for the general-purpose loop runner stored in:
 
-- `/Users/kietnguyen/Documents/New project/docs/codex-loop-runner/scripts/loop_runner.py`
-- `/Users/kietnguyen/Documents/New project/docs/codex-loop-runner/scripts/prompt_compiler.py`
-- `/Users/kietnguyen/Documents/New project/docs/codex-loop-runner/schemas/loop_result.schema.json`
+- source repo: `/home/ubuntu/tool-loop-codex/docs/codex-loop-runner/scripts/loop_runner.py`
+- installed skill copy: `/home/ubuntu/.codex/skills/codex-loop-runner/scripts/loop_runner.py`
+- installed prompt compiler: `/home/ubuntu/.codex/skills/codex-loop-runner/scripts/prompt_compiler.py`
+- installed schema: `/home/ubuntu/.codex/skills/codex-loop-runner/schemas/loop_result.schema.json`
 
 ## Explicit-use only
 
@@ -52,12 +53,22 @@ Runs the loop:
 
 - supports prompt-driven planner mode that generates task/context/dod inputs;
 - creates a run directory;
+- emits progress logs to `stderr` for each Codex turn;
 - writes prompts, raw responses, normalized state, and event logs;
 - writes `run_summary.json` so the current/final run state is easy to inspect;
 - extracts `thread_id`;
 - validates JSON output;
 - requests repair turns if the agent emits invalid JSON;
+- supports `--codex-timeout-seconds` to fail fast on stalled Codex calls;
 - stops when the contract says the work is truly done.
+
+### `scripts/iteration_time_loop_runner.py`
+
+Runs the same loop contract, but also enforces a total session time budget:
+
+- accepts `--iteration-time-seconds`;
+- caps each Codex turn by the remaining session budget;
+- stops with `reason = "iteration_time_exhausted"` when time runs out.
 
 ### `schemas/loop_result.schema.json`
 
@@ -90,14 +101,29 @@ Documents the intended result shape:
 ## Example invocation
 
 ```bash
-python3 "/Users/kietnguyen/Documents/New project/docs/codex-loop-runner/scripts/loop_runner.py" \
+python3 "/home/ubuntu/.codex/skills/codex-loop-runner/scripts/loop_runner.py" \
   --task-file "/abs/path/task.md" \
   --context-file "/abs/path/context.md" \
   --dod-file "/abs/path/definition-of-done.md" \
   --workspace "/abs/path/workspace" \
   --output-dir "/abs/path/loop-run-output" \
   --model "gpt-5.4" \
-  --max-loops 5
+  --max-loops 5 \
+  --codex-timeout-seconds 300
+```
+
+Time-budgeted variant:
+
+```bash
+python3 "/home/ubuntu/.codex/skills/codex-loop-runner/scripts/iteration_time_loop_runner.py" \
+  --task-file "/abs/path/task.md" \
+  --context-file "/abs/path/context.md" \
+  --dod-file "/abs/path/definition-of-done.md" \
+  --workspace "/abs/path/workspace" \
+  --output-dir "/abs/path/loop-run-output" \
+  --model "gpt-5.4" \
+  --max-loops 20 \
+  --iteration-time-seconds 1800
 ```
 
 Planner-first example:
@@ -129,7 +155,7 @@ If any one of those fails, continue looping or request a repair turn.
 Run:
 
 ```bash
-python3 -m unittest "/Users/kietnguyen/Documents/New project/docs/codex-loop-runner/tests/test_loop_runner.py"
+python3 -m unittest "/home/ubuntu/.codex/skills/codex-loop-runner/tests/test_loop_runner.py"
 ```
 
 Use this before claiming the package still works after edits.

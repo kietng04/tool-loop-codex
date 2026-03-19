@@ -7,17 +7,20 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-ROOT = Path("/Users/kietnguyen/Documents/New project/docs/codex-loop-runner")
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from loop_runner import (  # type: ignore
+    CodexCommandTimeoutError,
     LoopResultError,
+    decode_subprocess_output,
     extract_thread_id,
     parse_planner_result,
     parse_loop_result,
     prepare_prompt_driven_inputs,
     read_lines_file,
     run_loop,
+    run_codex_command,
     should_stop_loop,
 )
 from prompt_compiler import (  # type: ignore
@@ -25,6 +28,11 @@ from prompt_compiler import (  # type: ignore
     build_planner_prompt,
     build_resume_prompt,
     load_definition_of_done,
+)
+from iteration_time_loop_runner import (  # type: ignore
+    build_iteration_time_exhausted_result,
+    remaining_iteration_time_seconds,
+    resolve_turn_timeout_seconds,
 )
 
 
@@ -283,6 +291,51 @@ class LoopRunnerParsingTests(unittest.TestCase):
             ],
         )
 
+    def test_run_codex_command_raises_timeout_error(self) -> None:
+        with self.assertRaises(CodexCommandTimeoutError):
+            run_codex_command(
+                ["python3", "-c", "import time; time.sleep(2)"],
+                "",
+                Path("."),
+                timeout_seconds=1,
+            )
+
+    def test_decode_subprocess_output_accepts_bytes(self) -> None:
+        self.assertEqual(decode_subprocess_output(b"hello"), "hello")
+
+    def test_remaining_iteration_time_seconds_subtracts_elapsed_time(self) -> None:
+        remaining = remaining_iteration_time_seconds(10.0, 30, now=22.5)
+        self.assertEqual(remaining, 17.5)
+
+    def test_resolve_turn_timeout_seconds_prefers_smaller_budget(self) -> None:
+        self.assertEqual(
+            resolve_turn_timeout_seconds(
+                remaining_budget_seconds=12.2,
+                codex_timeout_seconds=30,
+            ),
+            13,
+        )
+
+    def test_resolve_turn_timeout_seconds_prefers_smaller_codex_timeout(self) -> None:
+        self.assertEqual(
+            resolve_turn_timeout_seconds(
+                remaining_budget_seconds=12.2,
+                codex_timeout_seconds=5,
+            ),
+            5,
+        )
+
+    def test_build_iteration_time_exhausted_result_marks_reason(self) -> None:
+        self.assertEqual(
+            build_iteration_time_exhausted_result(thread_id="abc-123", loop_index=4),
+            {
+                "thread_id": "abc-123",
+                "done": False,
+                "loop": 4,
+                "reason": "iteration_time_exhausted",
+            },
+        )
+
 
 class PlannerResultParsingTests(unittest.TestCase):
     def test_parse_planner_result_accepts_valid_contract(self) -> None:
@@ -375,16 +428,21 @@ class LoopRunnerExecutionTests(unittest.TestCase):
             command: list[str],
             prompt_text: str,
             cwd: Path,
-        ) -> subprocess.CompletedProcess[str]:
+            timeout_seconds: int | None,
+        ) -> tuple[subprocess.CompletedProcess[str], float]:
             del prompt_text
             del cwd
+            del timeout_seconds
             output_path = Path(command[command.index("-o") + 1])
             output_path.write_text(valid_result, encoding="utf-8")
-            return subprocess.CompletedProcess(
-                args=command,
-                returncode=0,
-                stdout=json.dumps({"type": "thread.started", "thread_id": "thread-123"}) + "\n",
-                stderr="",
+            return (
+                subprocess.CompletedProcess(
+                    args=command,
+                    returncode=0,
+                    stdout=json.dumps({"type": "thread.started", "thread_id": "thread-123"}) + "\n",
+                    stderr="",
+                ),
+                0.25,
             )
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -400,6 +458,8 @@ class LoopRunnerExecutionTests(unittest.TestCase):
                     model="gpt-5.4",
                     max_loops=3,
                     repair_attempts=1,
+                    timeout_retries=1,
+                    codex_timeout_seconds=30,
                 )
 
             self.assertEqual(exit_code, 0)
@@ -411,6 +471,190 @@ class LoopRunnerExecutionTests(unittest.TestCase):
             self.assertEqual(summary["loop_count"], 1)
             self.assertEqual(summary["stop_reason"], "done")
             self.assertEqual(summary["last_result"]["status"], "done")
+
+    def test_run_loop_start_timeout_writes_summary_and_partial_thread_id(self) -> None:
+        timeout_error = CodexCommandTimeoutError(
+            command=["codex", "exec"],
+            timeout_seconds=30,
+            stdout=json.dumps({"type": "thread.started", "thread_id": "thread-timeout-1"}) + "\n",
+            stderr="",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_dir = Path(tmp_dir) / "run-output"
+
+            with patch("loop_runner.run_codex_command", side_effect=timeout_error):
+                exit_code = run_loop(
+                    task="Finish the task.",
+                    context="No extra context.",
+                    definition_of_done=["Deliverable exists"],
+                    workspace=Path(tmp_dir),
+                    output_dir=output_dir,
+                    model="gpt-5.4",
+                    max_loops=3,
+                    repair_attempts=1,
+                    timeout_retries=1,
+                    codex_timeout_seconds=30,
+                )
+
+            self.assertEqual(exit_code, 124)
+            summary = json.loads((output_dir / "run_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["thread_id"], "thread-timeout-1")
+            self.assertEqual(summary["stop_reason"], "start_command_timeout")
+            self.assertIn("timed out after", summary["last_error"])
+            self.assertIsNotNone(summary["finished_at"])
+            self.assertEqual(
+                (output_dir / "thread_id.txt").read_text(encoding="utf-8"),
+                "thread-timeout-1",
+            )
+
+    def test_run_loop_resume_timeout_updates_summary(self) -> None:
+        initial_result = json.dumps(
+            {
+                "done": False,
+                "status": "continue",
+                "summary": "Loop 1 complete.",
+                "deliverable_message": "Still working.",
+                "next_step": "Continue to loop 2.",
+                "definition_of_done_check": [
+                    {
+                        "criterion": "Deliverable exists",
+                        "met": False,
+                        "evidence": "Still pending.",
+                    }
+                ],
+                "artifacts": [],
+                "blocked": False,
+            }
+        )
+
+        def fake_run_codex_command(
+            command: list[str],
+            prompt_text: str,
+            cwd: Path,
+            timeout_seconds: int | None,
+        ) -> tuple[subprocess.CompletedProcess[str], float]:
+            del prompt_text
+            del cwd
+            del timeout_seconds
+            output_path = Path(command[command.index("-o") + 1])
+            if "resume" in command:
+                raise CodexCommandTimeoutError(
+                    command=command,
+                    timeout_seconds=30,
+                    stdout=json.dumps({"type": "thread.started", "thread_id": "thread-123"}) + "\n",
+                    stderr="",
+                )
+            output_path.write_text(initial_result, encoding="utf-8")
+            return (
+                subprocess.CompletedProcess(
+                    args=command,
+                    returncode=0,
+                    stdout=json.dumps({"type": "thread.started", "thread_id": "thread-123"}) + "\n",
+                    stderr="",
+                ),
+                0.25,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_dir = Path(tmp_dir) / "run-output"
+
+            with patch("loop_runner.run_codex_command", side_effect=fake_run_codex_command):
+                exit_code = run_loop(
+                    task="Finish the task.",
+                    context="No extra context.",
+                    definition_of_done=["Deliverable exists"],
+                    workspace=Path(tmp_dir),
+                    output_dir=output_dir,
+                    model="gpt-5.4",
+                    max_loops=3,
+                    repair_attempts=1,
+                    timeout_retries=1,
+                    codex_timeout_seconds=30,
+                )
+
+            self.assertEqual(exit_code, 124)
+            summary = json.loads((output_dir / "run_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["thread_id"], "thread-123")
+            self.assertEqual(summary["loop_count"], 1)
+            self.assertEqual(summary["stop_reason"], "resume_command_timeout")
+            self.assertIn("timed out after", summary["last_error"])
+            self.assertIsNotNone(summary["finished_at"])
+
+    def test_run_loop_recovers_from_start_timeout_by_resuming_same_thread(self) -> None:
+        valid_result = json.dumps(
+            {
+                "done": True,
+                "status": "done",
+                "summary": "Recovered after timeout.",
+                "deliverable_message": "Final deliverable ready.",
+                "next_step": "",
+                "definition_of_done_check": [
+                    {
+                        "criterion": "Deliverable exists",
+                        "met": True,
+                        "evidence": "Verified in the workspace.",
+                    }
+                ],
+                "artifacts": ["/tmp/final-output.md"],
+                "blocked": False,
+            }
+        )
+        call_count = 0
+
+        def fake_run_codex_command(
+            command: list[str],
+            prompt_text: str,
+            cwd: Path,
+            timeout_seconds: int | None,
+        ) -> tuple[subprocess.CompletedProcess[str], float]:
+            nonlocal call_count
+            del prompt_text
+            del cwd
+            del timeout_seconds
+            call_count += 1
+            output_path = Path(command[command.index("-o") + 1])
+            if call_count == 1:
+                raise CodexCommandTimeoutError(
+                    command=command,
+                    timeout_seconds=30,
+                    stdout=json.dumps({"type": "thread.started", "thread_id": "thread-recover-1"}) + "\n",
+                    stderr="",
+                )
+            output_path.write_text(valid_result, encoding="utf-8")
+            return (
+                subprocess.CompletedProcess(
+                    args=command,
+                    returncode=0,
+                    stdout=json.dumps({"type": "turn.completed"}) + "\n",
+                    stderr="",
+                ),
+                0.25,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_dir = Path(tmp_dir) / "run-output"
+
+            with patch("loop_runner.run_codex_command", side_effect=fake_run_codex_command):
+                exit_code = run_loop(
+                    task="Finish the task.",
+                    context="No extra context.",
+                    definition_of_done=["Deliverable exists"],
+                    workspace=Path(tmp_dir),
+                    output_dir=output_dir,
+                    model="gpt-5.4",
+                    max_loops=3,
+                    repair_attempts=1,
+                    timeout_retries=1,
+                    codex_timeout_seconds=30,
+                )
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(call_count, 2)
+            summary = json.loads((output_dir / "run_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["thread_id"], "thread-recover-1")
+            self.assertEqual(summary["stop_reason"], "done")
+            self.assertEqual(summary["last_result"]["summary"], "Recovered after timeout.")
 
     def test_prepare_prompt_driven_inputs_writes_planning_artifacts(self) -> None:
         planner_result = json.dumps(
@@ -431,16 +675,21 @@ class LoopRunnerExecutionTests(unittest.TestCase):
             command: list[str],
             prompt_text: str,
             cwd: Path,
-        ) -> subprocess.CompletedProcess[str]:
+            timeout_seconds: int | None,
+        ) -> tuple[subprocess.CompletedProcess[str], float]:
             del prompt_text
             del cwd
+            del timeout_seconds
             output_path = Path(command[command.index("-o") + 1])
             output_path.write_text(planner_result, encoding="utf-8")
-            return subprocess.CompletedProcess(
-                args=command,
-                returncode=0,
-                stdout=json.dumps({"type": "thread.started", "thread_id": "planner-thread-1"}) + "\n",
-                stderr="",
+            return (
+                subprocess.CompletedProcess(
+                    args=command,
+                    returncode=0,
+                    stdout=json.dumps({"type": "thread.started", "thread_id": "planner-thread-1"}) + "\n",
+                    stderr="",
+                ),
+                0.25,
             )
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -454,6 +703,8 @@ class LoopRunnerExecutionTests(unittest.TestCase):
                     output_dir=output_dir,
                     model="gpt-5.4",
                     repair_attempts=1,
+                    timeout_retries=1,
+                    codex_timeout_seconds=30,
                 )
 
             self.assertIn("Add planner mode", task)
@@ -466,6 +717,77 @@ class LoopRunnerExecutionTests(unittest.TestCase):
             self.assertTrue((planning_dir / "generated-task.md").exists())
             self.assertTrue((planning_dir / "generated-context.md").exists())
             self.assertTrue((planning_dir / "generated-dod.md").exists())
+
+    def test_prepare_prompt_driven_inputs_recovers_from_planner_timeout(self) -> None:
+        planner_result = json.dumps(
+            {
+                "refined_task": "Add planner mode to the loop runner.",
+                "context_summary": "The existing package already supports explicit execution inputs.",
+                "definition_of_done": [
+                    "CLI accepts a high-level goal.",
+                    "A separate planner thread scans the workspace before execution.",
+                    "Generated task, context, and dod files are written to disk.",
+                ],
+                "assumptions": ["Codex can inspect the current workspace."],
+                "risks": ["Planner may include irrelevant files unless prompted carefully."],
+            }
+        )
+        call_count = 0
+
+        def fake_run_codex_command(
+            command: list[str],
+            prompt_text: str,
+            cwd: Path,
+            timeout_seconds: int | None,
+        ) -> tuple[subprocess.CompletedProcess[str], float]:
+            nonlocal call_count
+            del prompt_text
+            del cwd
+            del timeout_seconds
+            call_count += 1
+            output_path = Path(command[command.index("-o") + 1])
+            if call_count == 1:
+                raise CodexCommandTimeoutError(
+                    command=command,
+                    timeout_seconds=30,
+                    stdout=json.dumps({"type": "thread.started", "thread_id": "planner-recover-1"}) + "\n",
+                    stderr="",
+                )
+            output_path.write_text(planner_result, encoding="utf-8")
+            return (
+                subprocess.CompletedProcess(
+                    args=command,
+                    returncode=0,
+                    stdout=json.dumps({"type": "turn.completed"}) + "\n",
+                    stderr="",
+                ),
+                0.25,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_dir = Path(tmp_dir) / "run-output"
+
+            with patch("loop_runner.run_codex_command", side_effect=fake_run_codex_command):
+                task, context, definition_of_done = prepare_prompt_driven_inputs(
+                    goal="Add planner mode to the loop runner.",
+                    planner_context="This is a Python package inside docs/codex-loop-runner.",
+                    workspace=Path(tmp_dir),
+                    output_dir=output_dir,
+                    model="gpt-5.4",
+                    repair_attempts=1,
+                    timeout_retries=1,
+                    codex_timeout_seconds=30,
+                )
+
+            self.assertEqual(call_count, 2)
+            self.assertIn("Add planner mode", task)
+            self.assertIn("explicit execution inputs", context)
+            self.assertEqual(len(definition_of_done), 3)
+            planning_dir = output_dir / "planning"
+            self.assertEqual(
+                (planning_dir / "thread_id.txt").read_text(encoding="utf-8"),
+                "planner-recover-1",
+            )
 
 
 if __name__ == "__main__":
